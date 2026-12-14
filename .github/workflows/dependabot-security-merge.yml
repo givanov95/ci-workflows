@@ -309,6 +309,13 @@ jobs:
               return tuple(int(x or 0) for x in m.groups()) if m else None
 
 
+          def key(v, ref):
+              # A branch or git dependency (dev-main, a git URL) can move to other code under the same
+              # version string: compare its commit too. Such a key cannot be parsed, so any change of
+              # it leaves the PR for a human.
+              return v if parse(v) is not None or not ref else f"{v}#{ref}"
+
+
           def load(path):
               """name -> {version: development only?}"""
               data = json.load(open(path))
@@ -316,16 +323,20 @@ jobs:
               if eco == "composer":
                   for section, dev in (("packages", False), ("packages-dev", True)):
                       for p in data.get(section) or []:
-                          found.setdefault(p["name"], {})[p["version"]] = dev
+                          ref = (p.get("source") or {}).get("reference") or (p.get("dist") or {}).get("reference")
+                          found.setdefault(p["name"], {})[key(p["version"], ref)] = dev
                   return found
               if (data.get("lockfileVersion") or 1) < 2 or not isinstance(data.get("packages"), dict):
                   raise ValueError("package-lock.json v1 is not supported (lockfileVersion 2 or 3 is)")
               # One name can sit at several paths (node_modules/a/node_modules/b), in several versions.
-              for key, p in data["packages"].items():
-                  if "node_modules/" not in key or p.get("link") or "version" not in p:
+              for path, p in data["packages"].items():
+                  if "node_modules/" not in path or p.get("link") or "version" not in p:
                       continue
-                  versions = found.setdefault(key.rsplit("node_modules/", 1)[1], {})
-                  versions[p["version"]] = versions.get(p["version"], True) and bool(p.get("dev"))
+                  resolved = p.get("resolved") or ""
+                  git = resolved.startswith(("git", "github:")) or "#" in resolved
+                  v = f"{p['version']}#{resolved}" if git else p["version"]
+                  versions = found.setdefault(path.rsplit("node_modules/", 1)[1], {})
+                  versions[v] = versions.get(v, True) and bool(p.get("dev"))
               return found
 
 
@@ -355,10 +366,17 @@ jobs:
               elif after is None:
                   removed.append(f"{name} is removed ({', '.join(sorted(before))})")
               else:
+                  # Every new version is a patch over an old one, and every version that goes away
+                  # leaves one of the same major.minor behind (one name can sit at several paths in
+                  # npm: a copy must not jump by a minor or major under cover of another).
                   for v in sorted(set(after) - set(before)):
                       pv = parse(v)
                       if pv is None or not any((pb := parse(b)) is not None and pb[:2] == pv[:2] and pv > pb for b in before):
                           moved.append(f"{name} {' / '.join(sorted(before))} -> {v} is more than a patch update")
+                  for b in sorted(set(before) - set(after)) if len(before) > 1 else []:
+                      pb = parse(b)
+                      if pb is not None and not any((pa := parse(a)) is not None and pa[:2] == pb[:2] and pa >= pb for a in after):
+                          moved.append(f"{name} {b} is gone, with no {pb[0]}.{pb[1]}.x left ({', '.join(sorted(after))})")
           reasons += added + removed + moved
 
           if len(reasons) > 12:
@@ -448,6 +466,8 @@ jobs:
             echo
             printf '%s\n' "$REASON" | sed 's/^/- /'
             echo
+            echo "This PR has not been tested (the tests run only for a PR that is merged automatically) — do not merge it as it is."
+            echo
             echo "Do it by hand in a branch from \`$WORK_BRANCH\`${cmd:+: \`$cmd\`} (patch releases only; if the fix exists only in a newer minor, decide whether to take it), run the tests and deliver it as usual. Dependabot closes this PR once the fix reaches \`$BASE\`."
             case "$urgent" in
               yes) echo; echo "> [!WARNING]"; echo "> \`$BASE\` has a high or critical advisory in its production dependencies: the deploy gate blocks until it is fixed. A hotfix candidate." ;;
@@ -471,7 +491,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge "$PR_URL" --squash --delete-branch
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Only the head that was checked and tested: GitHub refuses the merge if Dependabot has
+        # pushed another one meanwhile (that push starts a run of its own).
+        run: gh pr merge "$PR_URL" --squash --delete-branch --match-head-commit "$HEAD_SHA"
 
       # A merge made with GITHUB_TOKEN does not trigger the push workflows, so start
       # the deploy explicitly (workflow_dispatch is the one event GITHUB_TOKEN may fire).

@@ -219,7 +219,9 @@ closed: another ecosystem with a lock file (yarn, pnpm, …), a lock file that c
 version that cannot be compared (`dev-main`) leaves the PR. GitHub Actions have no lock file and
 are checked as before.
 
-A PR left this way gets **one comment** (updated on every run, never repeated): the reasons, the
+A PR left this way gets **one comment** (updated on every run, never repeated): that it has not
+been tested (with `stage: decide` the caller's tests run only for a PR that will be merged — do not
+merge it as it is), the reasons, the
 command to do it by hand in a branch from `back-merge-branch` (or the base branch) —
 `composer update <pkg> -W --patch-only` / `npm update <pkg>` — and, for a production dependency,
 whether the base branch has a high or critical advisory in its production dependencies (`composer

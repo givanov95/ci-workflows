@@ -180,11 +180,34 @@ grep -q 'repos/o/r/contents/app/composer.lock?ref=H1' "$work/calls"; check 'read
 # ── npm ───────────────────────────────────────────────────────────────────────────────────────
 npm_lock "$work/n-from" node_modules/lib:2.1.0 node_modules/dep:1.0.3 node_modules/x/node_modules/dep:0.9.1 node_modules/tool:3.0.0:dev
 npm_lock "$work/n-patch" node_modules/lib:2.1.5 node_modules/dep:1.0.4 node_modules/x/node_modules/dep:0.9.1 node_modules/tool:3.0.0:dev
+npm_lock "$work/n-from2" node_modules/lib:2.1.0 node_modules/dep:1.0.3 node_modules/x/node_modules/dep:1.0.1 node_modules/tool:3.0.0:dev
 npm_lock "$work/n-dedupe" node_modules/lib:2.1.5 node_modules/dep:1.0.3 node_modules/tool:3.0.0:dev
+npm_lock "$work/n-from3" node_modules/lib:2.1.0 node_modules/dep:1.0.3 node_modules/x/node_modules/dep:2.0.1 node_modules/tool:3.0.0:dev
+npm_lock "$work/n-hoist" node_modules/lib:2.1.5 node_modules/dep:2.0.5 node_modules/tool:3.0.0:dev
 npm_lock "$work/n-minor" node_modules/lib:2.1.5 node_modules/dep:1.1.0 node_modules/x/node_modules/dep:0.9.1 node_modules/tool:3.0.0:dev
 npm_lock "$work/n-dev" node_modules/lib:2.1.0 node_modules/dep:1.0.3 node_modules/x/node_modules/dep:0.9.1 node_modules/tool:3.0.1:dev
 lock 'npm: others patch'                    true  ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from" HEAD_FILE="$work/n-patch"
-lock 'npm: a nested copy goes away (dedupe)' true ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from" HEAD_FILE="$work/n-dedupe"
+lock 'npm: a nested copy of the same minor goes away (dedupe)' true ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from2" HEAD_FILE="$work/n-dedupe"
+lock 'npm: a nested copy of another minor goes away' false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from" HEAD_FILE="$work/n-dedupe"
+lock 'npm: 1.x replaced by a hoisted 2.x patch' false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from3" HEAD_FILE="$work/n-hoist"
+reason_has 'npm: the major jump is named' 'dep 1.0.3 is gone, with no 1.0.x left (2.0.5)'
+python3 - "$work" <<'PY'
+import json, sys
+w = sys.argv[1]
+def lock(file, git_ref, branch_ref):
+    json.dump({"lockfileVersion": 3, "packages": {
+        "node_modules/lib": {"version": "2.1.5"},
+        "node_modules/g": {"version": "1.0.0", "resolved": f"git+ssh://git@github.com/o/g.git#{git_ref}"},
+        "node_modules/r": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/r/-/r-1.0.0.tgz"}}}, open(f"{w}/{file}.npm", "w"))
+    json.dump({"packages": [{"name": "a/pkg", "version": "1.2.1"},
+                            {"name": "b/dep", "version": "dev-main", "source": {"reference": branch_ref}}],
+               "packages-dev": []}, open(f"{w}/{file}.composer", "w"))
+lock("ref1", "aaa", "abc")
+lock("ref2", "bbb", "def")
+PY
+lock 'composer: a branch dependency moves to another commit' false DEPENDENCY_NAMES=a/pkg FROM_FILE="$work/ref1.composer" HEAD_FILE="$work/ref2.composer"
+lock 'composer: a branch dependency stays on its commit'     true  DEPENDENCY_NAMES=a/pkg FROM_FILE="$work/ref1.composer" HEAD_FILE="$work/ref1.composer"
+lock 'npm: a git dependency moves to another commit'          false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/ref1.npm" HEAD_FILE="$work/ref2.npm"
 lock 'npm: another package by a minor'      false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from" HEAD_FILE="$work/n-minor"
 lock 'npm: development-only'                false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=tool FROM_FILE="$work/n-from" HEAD_FILE="$work/n-dev"
 echo '{"lockfileVersion": 1, "dependencies": {}}' > "$work/n-v1"
@@ -221,6 +244,7 @@ body_lacks() { ! grep -qF -- "$2" "$work/body"; check "$1" $? "the comment shoul
 comment 'high/critical in main' AUDIT=2
 grep -qx new "$work/comments"; check 'a new comment is posted' $? 'gh pr comment'
 body_has 'the comment carries the marker'     '<!-- dependabot-security-merge -->'
+body_has 'the comment says it is untested'    'do not merge it as it is'
 body_has 'the comment lists every reason'     '- symfony/polyfill-deepclone is added (v1.43.2)'
 body_has 'the comment gives the command'      '`composer update laravel/framework -W --patch-only`'
 body_has 'the comment names the work branch'  'in a branch from `dev`'
