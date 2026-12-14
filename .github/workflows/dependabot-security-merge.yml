@@ -47,8 +47,9 @@ name: Dependabot Security Merge
 #
 # The lock file decides too (see Check lock file): the PR is merged only when every other
 # package moves by a patch at most, none is added or removed, and the updated package is a
-# production dependency. Otherwise it stays open with a comment: why, how to do it by hand, and
-# whether the base branch has a high/critical advisory (a hotfix candidate).
+# production dependency. A security update left for a human (by Decide or by the lock file) gets
+# a comment: why, how to do it by hand, and whether the base branch has a high/critical advisory
+# (a hotfix candidate). Version updates get none.
 #
 # No personal access token: the merge uses the job's own GITHUB_TOKEN (permissions
 # raised above). A merge made with GITHUB_TOKEN does not trigger `push` workflows, so
@@ -240,8 +241,7 @@ jobs:
 
           if [ "$security" != true ]; then
             echo "::notice::Not a security update — left for manual review."
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            echo "reason=not a security update (a version update)" >> "$GITHUB_OUTPUT"
+            echo "merge=false" >> "$GITHUB_OUTPUT"   # no reason: a version update gets no comment
           elif [ -z "$level" ]; then
             echo "::notice::Security update whose bump level could not be determined — left for manual review."
             echo "merge=false" >> "$GITHUB_OUTPUT"
@@ -396,7 +396,9 @@ jobs:
                   # paths in npm: a copy must not jump further under cover of another).
                   for v in sorted(set(after) - set(before)):
                       pv = parse(v)
-                      if pv is None or not any((pb := parse(b)) is not None and pv > pb and level(pb, pv) in levels for b in before):
+                      if pv is None:
+                          moved.append(f"{name} {' / '.join(sorted(before))} -> {v} cannot be compared")
+                      elif not any((pb := parse(b)) is not None and pv > pb and level(pb, pv) in levels for b in before):
                           moved.append(f"{name} {' / '.join(sorted(before))} -> {v} is more than a {top} update")
                   for b in sorted(set(before) - set(after)) if len(before) > 1 else []:
                       pb = parse(b)
@@ -418,13 +420,13 @@ jobs:
             leave "$(jq -r '.reasons | join("\n")' <<<"$verdict")"
           fi
 
-      # A PR the lock file check leaves open gets one comment (updated on every run, never
+      # A security update left for a human (by Decide or the lock file check) gets one comment (updated on every run, never
       # repeated): why, how to do it by hand, and whether the base branch has a high/critical
       # advisory in production - then the deploy gate blocks until it is fixed (a hotfix
       # candidate). Never fails the job.
       - name: Comment
         id: comment
-        if: steps.decide.outputs.merge == 'false' || steps.lock.outputs.merge == 'false'
+        if: steps.lock.outputs.merge == 'false' || (steps.decide.outputs.merge == 'false' && steps.decide.outputs.reason != '')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -491,9 +493,9 @@ jobs:
             echo
             printf '%s\n' "$REASON" | sed 's/^/- /'
             echo
-            echo "This PR has not been tested (the tests run only for a PR that is merged automatically) — do not merge it as it is."
+            echo "Do not merge this PR as it is: with the decide stage its tests do not run."
             echo
-            echo "Do it by hand in a branch from \`$WORK_BRANCH\`${cmd:+: \`$cmd\`} (patch releases only; if the fix exists only in a newer minor, decide whether to take it), run the tests and deliver it as usual. Dependabot closes this PR once the fix reaches \`$BASE\`."
+            echo "Do it by hand in a branch from \`$WORK_BRANCH\`${cmd:+: \`$cmd\`} (patch releases where possible; if the fix exists only in a newer minor or major, decide whether to take it), run the tests and deliver it as usual. Dependabot closes this PR once the fix reaches \`$BASE\`."
             case "$urgent" in
               yes) echo; echo "> [!WARNING]"; echo "> \`$BASE\` has a high or critical advisory in its production dependencies: the deploy gate blocks until it is fixed. A hotfix candidate." ;;
               unknown) echo; echo "The severity in \`$BASE\` could not be checked here: see the \`Security audit\` step of the deploy or the weekly audit issue." ;;

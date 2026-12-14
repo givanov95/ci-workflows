@@ -169,6 +169,7 @@ lock 'a package is added'                  false DEPENDENCY_NAMES=a/pkg FROM_FIL
 lock 'a package is removed'                false DEPENDENCY_NAMES=a/pkg FROM_FILE="$work/c-from" HEAD_FILE="$work/c-removed"
 lock 'another package is downgraded'       false DEPENDENCY_NAMES=a/pkg FROM_FILE="$work/c-from" HEAD_FILE="$work/c-down"
 lock 'a version that cannot be read'       false DEPENDENCY_NAMES=a/pkg FROM_FILE="$work/c-from-branch" HEAD_FILE="$work/c-branch"
+reason_has 'says it cannot be compared' 'b/dep dev-main -> dev-next cannot be compared'
 lock 'development-only (packages-dev)'     false DEPENDENCY_NAMES=c/tool FROM_FILE="$work/c-from" HEAD_FILE="$work/c-dev"
 lock 'development-only, merge allowed'     true  MERGE_DEV=true DEPENDENCY_NAMES=c/tool FROM_FILE="$work/c-from" HEAD_FILE="$work/c-dev"
 lock 'production and development together' true  DEPENDENCY_NAMES='a/pkg, c/tool' FROM_FILE="$work/c-from" HEAD_FILE="$work/c-dev"
@@ -252,7 +253,7 @@ body_lacks() { ! grep -qF -- "$2" "$work/body"; check "$1" $? "the comment shoul
 comment 'high/critical in main' AUDIT=2
 grep -qx new "$work/comments"; check 'a new comment is posted' $? 'gh pr comment'
 body_has 'the comment carries the marker'     '<!-- dependabot-security-merge -->'
-body_has 'the comment says it is untested'    'do not merge it as it is'
+body_has 'the comment says not to merge it'    'Do not merge this PR as it is'
 body_has 'the comment lists every reason'     '- symfony/polyfill-deepclone is added (v1.43.2)'
 body_has 'the comment gives the command'      '`composer update laravel/framework -W --patch-only`'
 body_has 'the comment names the work branch'  'in a branch from `dev`'
