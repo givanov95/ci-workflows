@@ -1,0 +1,30 @@
+{
+ "packages": [
+  {
+   "name": "laravel/framework",
+   "version": "v13.40.0"
+  },
+  {
+   "name": "monolog/monolog",
+   "version": "3.12.1"
+  },
+  {
+   "name": "symfony/console",
+   "version": "v8.1.12"
+  },
+  {
+   "name": "symfony/polyfill-uuid",
+   "version": "v1.43.0"
+  },
+  {
+   "name": "symfony/routing",
+   "version": "v8.1.12"
+  }
+ ],
+ "packages-dev": [
+  {
+   "name": "phpunit/phpunit",
+   "version": "12.5.1"
+  }
+ ]
+}

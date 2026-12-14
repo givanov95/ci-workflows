@@ -8,10 +8,10 @@
 #
 # The steps' scripts are lifted out of the workflow and run as Actions runs a `run:` block (bash -e)
 # with `gh`, `composer` and `npm` stubbed, so nothing here touches GitHub or a registry.
-# fixtures/appointix-378-*.composer.lock are the lock files before and after
-# gwebsolutions-dev/appointix#378 ("laravel/framework 13.40.0 -> 13.44.1", which also moved Symfony
-# 8.1 -> 8.2), fixtures/appointix-377-*.package-lock.json before and after #377 (minimatch, a
-# development-only dependency), trimmed to names, versions and the dev flag.
+# fixtures/framework-minor.*.composer.lock are a trimmed real case: a "laravel/framework 13.40.0 ->
+# 13.44.1" security update that also moved Symfony 8.1 -> 8.2 and swapped a polyfill;
+# fixtures/dev-minimatch.*.package-lock.json one of a development-only dependency (minimatch) that
+# also moved another package by a minor.
 #
 #   tests/dependabot-security-merge/lock.test.sh
 #
@@ -124,7 +124,7 @@ lock() {
     : > "$work/out"
     : > "$work/calls"
     env -i PATH="$work/bin:$PATH" GH_TOKEN=x REPO=o/r ECOSYSTEM=composer DIRECTORY=/ \
-        BASE_SHA=B1 HEAD_SHA=H1 MERGE_DEV=false CALLS="$work/calls" GITHUB_OUTPUT="$work/out" \
+        BASE_SHA=B1 HEAD_SHA=H1 MERGE_DEV=false ALLOWED=patch,minor CALLS="$work/calls" GITHUB_OUTPUT="$work/out" \
         "$@" bash -e "$work/lock.sh" > "$work/log" 2>&1
     rc=$?
     got=$(sed -n 's/^merge=//p' "$work/out")
@@ -137,20 +137,21 @@ reason_has() { # reason_has <name> <text>
 }
 
 # ── the real PRs ──────────────────────────────────────────────────────────────────────────────
-lock 'appointix #378: laravel/framework, but Symfony 8.1 -> 8.2'  false \
-    DEPENDENCY_NAMES=laravel/framework FROM_FILE="$fixtures/appointix-378-base.composer.lock" HEAD_FILE="$fixtures/appointix-378-head.composer.lock"
-reason_has '#378 names a Symfony minor'      'symfony/console v8.1.12 -> v8.2.0 is more than a patch update'
-reason_has '#378 names the added package'    'symfony/polyfill-deepclone is added'
-reason_has '#378 names the removed package'  'symfony/polyfill-uuid is removed'
-grep -q '^production=true$' "$work/out"; check '#378 is a production dependency' $? 'production=true'
+lock 'framework minor, but Symfony 8.1 -> 8.2'  false \
+    DEPENDENCY_NAMES=laravel/framework ALLOWED=patch,minor FROM_FILE="$fixtures/framework-minor.before.composer.lock" HEAD_FILE="$fixtures/framework-minor.after.composer.lock"
+reason_has 'names the Symfony minor'      'symfony/console v8.1.12 -> v8.2.0 is more than a patch update'
+reason_has 'names the added package'      'symfony/polyfill-deepclone is added'
+reason_has 'names the removed package'    'symfony/polyfill-uuid is removed'
+! grep -q -e 'laravel/framework' -e 'monolog' -e 'symfony/routing' "$work/out"; check 'the allowed minor and the patches are not reasons' $? 'only symfony/console and the polyfills'
+grep -q '^production=true$' "$work/out"; check 'framework is a production dependency' $? 'production=true'
 
-lock 'appointix #377: minimatch is development-only'  false \
-    ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=minimatch FROM_FILE="$fixtures/appointix-377-base.package-lock.json" HEAD_FILE="$fixtures/appointix-377-head.package-lock.json"
-reason_has '#377 says why' 'minimatch is a development-only dependency'
-grep -q '^production=false$' "$work/out"; check '#377 is not a production dependency' $? 'production=false'
-lock 'appointix #377 with merge-dev-dependencies: still a minor elsewhere'  false \
-    MERGE_DEV=true ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=minimatch FROM_FILE="$fixtures/appointix-377-base.package-lock.json" HEAD_FILE="$fixtures/appointix-377-head.package-lock.json"
-reason_has '#377 also moved a dependency by a minor' '@isaacs/nonrecursive-glob-match 1.0.3 -> 1.1.0 is more than a patch update'
+lock 'minimatch is development-only'  false \
+    ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=minimatch FROM_FILE="$fixtures/dev-minimatch.before.package-lock.json" HEAD_FILE="$fixtures/dev-minimatch.after.package-lock.json"
+reason_has 'says why' 'minimatch is a development-only dependency'
+grep -q '^production=false$' "$work/out"; check 'minimatch is not a production dependency' $? 'production=false'
+lock 'minimatch with merge-dev-dependencies: still a minor elsewhere'  false \
+    MERGE_DEV=true ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=minimatch FROM_FILE="$fixtures/dev-minimatch.before.package-lock.json" HEAD_FILE="$fixtures/dev-minimatch.after.package-lock.json"
+reason_has 'the other minor is named' '@isaacs/nonrecursive-glob-match 1.0.3 -> 1.1.0 is more than a patch update'
 
 # ── composer ──────────────────────────────────────────────────────────────────────────────────
 composer_lock "$work/c-from" prod:a/pkg:1.2.0 prod:b/dep:v2.3.1 dev:c/tool:1.0.0
@@ -190,7 +191,14 @@ lock 'npm: others patch'                    true  ECOSYSTEM=npm_and_yarn DEPENDE
 lock 'npm: a nested copy of the same minor goes away (dedupe)' true ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from2" HEAD_FILE="$work/n-dedupe"
 lock 'npm: a nested copy of another minor goes away' false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from" HEAD_FILE="$work/n-dedupe"
 lock 'npm: 1.x replaced by a hoisted 2.x patch' false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES=lib FROM_FILE="$work/n-from3" HEAD_FILE="$work/n-hoist"
-reason_has 'npm: the major jump is named' 'dep 1.0.3 is gone, with no 1.0.x left (2.0.5)'
+reason_has 'npm: the major jump is named' 'dep 1.0.3 is gone, with nothing within a patch update of it left (2.0.5)'
+npm_lock "$work/n-named-from" node_modules/lib:2.1.0 node_modules/x/node_modules/lib:1.0.0
+npm_lock "$work/n-named-major" node_modules/lib:2.1.5 node_modules/x/node_modules/lib:3.0.0
+npm_lock "$work/n-named-minor" node_modules/lib:2.1.5 node_modules/x/node_modules/lib:1.2.0
+lock 'npm: another copy of the updated package by a major' false ECOSYSTEM=npm_and_yarn ALLOWED=patch,minor DEPENDENCY_NAMES=lib FROM_FILE="$work/n-named-from" HEAD_FILE="$work/n-named-major"
+reason_has 'npm: the copy is named' 'lib 1.0.0 / 2.1.0 -> 3.0.0 is more than a minor update'
+lock 'npm: another copy of the updated package by a minor' true ECOSYSTEM=npm_and_yarn ALLOWED=patch,minor DEPENDENCY_NAMES=lib FROM_FILE="$work/n-named-from" HEAD_FILE="$work/n-named-minor"
+lock 'npm: ... but only patches allowed'                   false ECOSYSTEM=npm_and_yarn ALLOWED=patch DEPENDENCY_NAMES=lib FROM_FILE="$work/n-named-from" HEAD_FILE="$work/n-named-minor"
 python3 - "$work" <<'PY'
 import json, sys
 w = sys.argv[1]
@@ -260,6 +268,8 @@ grep -qx patched "$work/comments"; check 'the earlier comment is edited, not rep
 comment 'development-only: no audit' PRODUCTION=false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES='minimatch' REASON='minimatch is a development-only dependency'
 ! grep -q -e 'audit' "$work/calls"; check 'no audit for a development-only dependency' $? 'no audit call'
 body_has 'npm command' '`npm update minimatch`'
+comment 'left by Decide (a major)' AUDIT=0 REASON='a major update, and only [patch,minor] are merged automatically'
+body_has 'a Decide reason is commented too' '- a major update, and only [patch,minor] are merged automatically'
 
 echo "lock.test.sh: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

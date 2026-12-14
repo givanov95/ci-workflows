@@ -207,8 +207,8 @@ left open for a human.
 
 **Lock file.** Dependabot updates the named package together with all its dependencies (for
 composer `composer update <pkg> --with-all-dependencies`; not configurable), so the PR title says
-nothing about the rest of the lock file — gwebsolutions-dev/appointix#378, "laravel/framework
-13.40.0 → 13.44.1", also moved Symfony 8.1 → 8.2. `update-types` in `dependabot.yml` does not help:
+nothing about the rest of the lock file — a "laravel/framework 13.40.0 → 13.44.1" PR moved ~30
+packages, Symfony 8.1 → 8.2 among them. `update-types` in `dependabot.yml` does not help:
 it applies to version updates only. So the PR's `composer.lock` / `package-lock.json` (v2/v3) is
 compared with the one it branched from: it is merged only when every **other** package moves by a
 patch at most and none is added or removed, and when the updated package is a **production**
@@ -219,7 +219,8 @@ closed: another ecosystem with a lock file (yarn, pnpm, …), a lock file that c
 version that cannot be compared (`dev-main`) leaves the PR. GitHub Actions have no lock file and
 are checked as before.
 
-A PR left this way gets **one comment** (updated on every run, never repeated): that it has not
+Every PR left for a human — by the lock file or already by the checks above (not a security
+update, a level outside `allowed-update-types`) — gets **one comment** (updated on every run, never repeated): that it has not
 been tested (with `stage: decide` the caller's tests run only for a PR that will be merged — do not
 merge it as it is), the reasons, the
 command to do it by hand in a branch from `back-merge-branch` (or the base branch) —
@@ -227,7 +228,7 @@ command to do it by hand in a branch from `back-merge-branch` (or the base branc
 whether the base branch has a high or critical advisory in its production dependencies (`composer
 audit` / `npm audit` on its lock file, no install): then the deploy gate blocks until it is fixed,
 and the comment marks it a hotfix candidate. Covered by `tests/dependabot-security-merge/lock.test.sh`
-(the lock files before and after appointix #377 and #378 are fixtures).
+(trimmed lock files of such a framework update and of a development-only one are fixtures).
 
 A PR that bumps several dependencies at once (a vulnerable package plus its ancestor, a
 `dependabot/…/multi-…` branch) has no `update-type` from `dependabot/fetch-metadata`. For those
@@ -251,7 +252,7 @@ minutes; the merge commit is tested with the next PR or promotion. Covered by
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `stage` | `merge` | `decide`: only decide (and comment when the PR is left for a human); the output `merge` gates the caller's tests. `merge`: decide and merge. |
+| `stage` | `merge` | `decide`: only decide (and comment when the PR is left for a human); the output `merge` gates the caller's tests. `merge`: decide and merge. Anything else fails. Pass the other inputs to both calls alike. |
 | `allowed-update-types` | `patch,minor` | Semver levels that may be merged automatically (the named package; every other package in the lock file: patch only). |
 | `merge-dev-dependencies` | `false` | Also merge (and deploy) a security update of a development-only dependency. |
 | `deploy-workflow` | – | Workflow file to start after the merge (e.g. `deploy.yml`). Leave empty if nothing deploys on push. |
@@ -283,6 +284,7 @@ jobs:
     uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<commit-sha>  # v1.12.0
     with:
       stage: decide
+      back-merge-branch: dev   # pass the same inputs as to merge: this call writes the comment
 
   ci:
     needs: decide

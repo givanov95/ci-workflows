@@ -20,6 +20,7 @@ name: Dependabot Security Merge
 #       uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<sha>
 #       with:
 #         stage: decide
+#         back-merge-branch: dev        # the same inputs as the merge call (the comment names it)
 #     ci:
 #       needs: decide
 #       if: needs.decide.outputs.merge == 'true'
@@ -105,6 +106,16 @@ jobs:
     outputs:
       merge: ${{ steps.lock.outputs.merge == 'true' && 'true' || 'false' }}
     steps:
+      # A typo must not turn the decide call (before the tests) into a merge.
+      - name: Check inputs
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          case "$STAGE" in
+            decide|merge) ;;
+            *) echo "::error::stage must be 'decide' or 'merge', not '$STAGE'"; exit 1 ;;
+          esac
+
       - name: Fetch Dependabot metadata
         id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -230,19 +241,22 @@ jobs:
           if [ "$security" != true ]; then
             echo "::notice::Not a security update — left for manual review."
             echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "reason=not a security update (a version update)" >> "$GITHUB_OUTPUT"
           elif [ -z "$level" ]; then
             echo "::notice::Security update whose bump level could not be determined — left for manual review."
             echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "reason=the version jump of the update could not be determined" >> "$GITHUB_OUTPUT"
           elif [ "$allowed" != true ]; then
             echo "::notice::Security update with '$level' bump is not in [$ALLOWED] — left for manual review."
             echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "reason=a $level update, and only [$ALLOWED] are merged automatically" >> "$GITHUB_OUTPUT"
           else
             echo "merge=true" >> "$GITHUB_OUTPUT"
           fi
 
       # Dependabot updates the named package together with all its dependencies (for composer it
       # runs `composer update <pkg> --with-all-dependencies`, not configurable), so the PR's title
-      # says nothing about the rest of the lock file: a "laravel/framework 13.40 -> 13.44" PR moved
+      # says nothing about the rest of the lock file: a "laravel/framework 13.40 -> 13.44" PR can move
       # Symfony 8.1 -> 8.2. Merge only when every other package moves by a patch at most and none is
       # added or removed, and only a production dependency (a development-only one changes nothing
       # in production, so it is not worth a deploy). Read from the lock file itself:
@@ -260,6 +274,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_DEV: ${{ inputs.merge-dev-dependencies }}
+          ALLOWED: ${{ inputs.allowed-update-types }}
         run: |
           work="$(mktemp -d)"
           err="$work/err"
@@ -294,12 +309,12 @@ jobs:
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$path?ref=$HEAD_SHA" > "$work/head" 2>"$err" \
             || leave "$path could not be read in the PR ($(failure)); only composer.lock and package-lock.json are checked"
 
-          verdict="$(python3 - "$ECOSYSTEM" "$work/from" "$work/head" "$DEPENDENCY_NAMES" "$MERGE_DEV" <<'PY'
+          verdict="$(python3 - "$ECOSYSTEM" "$work/from" "$work/head" "$DEPENDENCY_NAMES" "$MERGE_DEV" "$ALLOWED" <<'PY'
           import json
           import re
           import sys
 
-          eco, from_file, head_file, names_arg, merge_dev = sys.argv[1:6]
+          eco, from_file, head_file, names_arg, merge_dev, allowed_arg = sys.argv[1:7]
           names = [n.strip() for n in names_arg.split(",") if n.strip()]
           version = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
 
@@ -307,6 +322,17 @@ jobs:
           def parse(v):
               m = version.match(v or "")
               return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+          def level(a, b):
+              """The semver level of the step from a to b (parsed, a < b)."""
+              return "patch" if a[:2] == b[:2] else "minor" if a[0] == b[0] else "major"
+
+
+          # The updated package may move as far as allowed-update-types (Decide checked the step
+          # Dependabot reports; here every copy of it in the lock file); every other one by a patch.
+          named_levels = {x.strip() for x in allowed_arg.split(",") if x.strip()}
+          named_top = next((x for x in ("major", "minor", "patch") if x in named_levels), "patch")
 
 
           def key(v, ref):
@@ -358,25 +384,24 @@ jobs:
 
           added, removed, moved = [], [], []
           for name in sorted(set(old) | set(new)):
-              if name in names:
-                  continue
+              levels, top = (named_levels, named_top) if name in names else ({"patch"}, "patch")
               before, after = old.get(name), new.get(name)
               if before is None:
                   added.append(f"{name} is added ({', '.join(sorted(after))})")
               elif after is None:
                   removed.append(f"{name} is removed ({', '.join(sorted(before))})")
               else:
-                  # Every new version is a patch over an old one, and every version that goes away
-                  # leaves one of the same major.minor behind (one name can sit at several paths in
-                  # npm: a copy must not jump by a minor or major under cover of another).
+                  # Every new version is a step within `levels` over an old one, and every version that
+                  # goes away leaves one within `levels` of it behind (one name can sit at several
+                  # paths in npm: a copy must not jump further under cover of another).
                   for v in sorted(set(after) - set(before)):
                       pv = parse(v)
-                      if pv is None or not any((pb := parse(b)) is not None and pb[:2] == pv[:2] and pv > pb for b in before):
-                          moved.append(f"{name} {' / '.join(sorted(before))} -> {v} is more than a patch update")
+                      if pv is None or not any((pb := parse(b)) is not None and pv > pb and level(pb, pv) in levels for b in before):
+                          moved.append(f"{name} {' / '.join(sorted(before))} -> {v} is more than a {top} update")
                   for b in sorted(set(before) - set(after)) if len(before) > 1 else []:
                       pb = parse(b)
-                      if pb is not None and not any((pa := parse(a)) is not None and pa[:2] == pb[:2] and pa >= pb for a in after):
-                          moved.append(f"{name} {b} is gone, with no {pb[0]}.{pb[1]}.x left ({', '.join(sorted(after))})")
+                      if pb is not None and not any((pa := parse(a)) is not None and pa > pb and level(pb, pa) in levels for a in after):
+                          moved.append(f"{name} {b} is gone, with nothing within a {top} update of it left ({', '.join(sorted(after))})")
           reasons += added + removed + moved
 
           if len(reasons) > 12:
@@ -399,7 +424,7 @@ jobs:
       # candidate). Never fails the job.
       - name: Comment
         id: comment
-        if: steps.lock.outputs.merge == 'false'
+        if: steps.decide.outputs.merge == 'false' || steps.lock.outputs.merge == 'false'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -412,7 +437,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           WORK_BRANCH: ${{ inputs.back-merge-branch || github.event.pull_request.base.ref }}
-          REASON: ${{ steps.lock.outputs.reason }}
+          REASON: ${{ steps.lock.outputs.reason || steps.decide.outputs.reason }}
           PRODUCTION: ${{ steps.lock.outputs.production }}
         run: |
           work="$(mktemp -d)"
@@ -487,7 +512,7 @@ jobs:
 
       - name: Merge
         id: merge
-        if: steps.lock.outputs.merge == 'true' && inputs.stage != 'decide'
+        if: steps.lock.outputs.merge == 'true' && inputs.stage == 'merge'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
