@@ -3,16 +3,26 @@ name: Dependabot Security Merge
 # Reusable gate + merge for Dependabot *security* updates.
 #
 # It does NOT run tests itself: every project has its own CI (databases, asset
-# build, ...). Run that CI as a job of the caller and make this one depend on it,
-# so a red build never gets merged:
+# build, ...). Call this workflow twice: first with `stage: decide`, so the tests run only for a
+# PR that will be merged, then (default `stage: merge`) after the tests, so a red build never
+# gets merged:
 #
 #   on:
 #     pull_request:
 #       branches: [main]
 #
 #   jobs:
+#     decide:
+#       permissions:             # as for merge: a called job may not ask for more than its caller grants
+#         contents: write
+#         pull-requests: write
+#         actions: write
+#       uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<sha>
+#       with:
+#         stage: decide
 #     ci:
-#       if: github.actor == 'dependabot[bot]'
+#       needs: decide
+#       if: needs.decide.outputs.merge == 'true'
 #       ...                      # the project's own test job
 #     merge:
 #       needs: ci
@@ -20,16 +30,24 @@ name: Dependabot Security Merge
 #         contents: write
 #         pull-requests: write
 #         actions: write
-#       uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@v1
+#       uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<sha>
 #       with:
 #         deploy-workflow: deploy.yml   # omit if the project does not deploy
 #         back-merge-branch: dev        # omit if work is based on main itself
+#
+# A single `merge` call after `ci` (without the decide stage) still works: it decides the same,
+# only after the tests have run.
 #
 # What it merges: a PR opened by Dependabot that is a security update (an ecosystem not
 # configured for version updates in dependabot.yml, or marked as one — see Decide) and bumps patch/minor versions only. Anything else — version
 # updates, majors — is left for a human. A PR that bumps several dependencies has no
 # update-type from fetch-metadata; its level is read from Dependabot's commit message, and
 # the PR is left alone if any dependency cannot be read (see Decide).
+#
+# The lock file decides too (see Check lock file): the PR is merged only when every other
+# package moves by a patch at most, none is added or removed, and the updated package is a
+# production dependency. Otherwise it stays open with a comment: why, how to do it by hand, and
+# whether the base branch has a high/critical advisory (a hotfix candidate).
 #
 # No personal access token: the merge uses the job's own GITHUB_TOKEN (permissions
 # raised above). A merge made with GITHUB_TOKEN does not trigger `push` workflows, so
@@ -40,7 +58,21 @@ name: Dependabot Security Merge
 # `back-merge-branch` and it is brought up to date right after the merge (see Back-merge).
 on:
   workflow_call:
+    outputs:
+      merge:
+        description: "'true' when the PR qualifies for the automatic merge: gate the caller's tests on it after the decide stage."
+        value: ${{ jobs.merge.outputs.merge }}
     inputs:
+      stage:
+        description: >-
+          decide: only decide (and comment when the PR is left for a human), so that the caller
+          runs its tests only for a PR that will be merged. merge (default): decide and merge.
+        type: string
+        default: 'merge'
+      merge-dev-dependencies:
+        description: Also merge (and deploy) a security update of a development-only dependency.
+        type: boolean
+        default: false
       allowed-update-types:
         description: Comma-separated semver levels that may be merged automatically.
         type: string
@@ -62,7 +94,7 @@ on:
 
 jobs:
   merge:
-    name: Merge security update
+    name: ${{ inputs.stage == 'decide' && 'Decide security update' || 'Merge security update' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -70,6 +102,8 @@ jobs:
       pull-requests: write
       actions: write
     if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    outputs:
+      merge: ${{ steps.lock.outputs.merge == 'true' && 'true' || 'false' }}
     steps:
       - name: Fetch Dependabot metadata
         id: meta
@@ -206,9 +240,234 @@ jobs:
             echo "merge=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Dependabot updates the named package together with all its dependencies (for composer it
+      # runs `composer update <pkg> --with-all-dependencies`, not configurable), so the PR's title
+      # says nothing about the rest of the lock file: a "laravel/framework 13.40 -> 13.44" PR moved
+      # Symfony 8.1 -> 8.2. Merge only when every other package moves by a patch at most and none is
+      # added or removed, and only a production dependency (a development-only one changes nothing
+      # in production, so it is not worth a deploy). Read from the lock file itself:
+      # fetch-metadata says only `indirect` for a transitive dependency. Fails closed: a lock file
+      # that cannot be read or compared leaves the PR for a human.
+      - name: Check lock file
+        id: lock
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          DIRECTORY: ${{ steps.meta.outputs.directory }}
+          DEPENDENCY_NAMES: ${{ steps.meta.outputs.dependency-names }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_DEV: ${{ inputs.merge-dev-dependencies }}
+        run: |
+          work="$(mktemp -d)"
+          err="$work/err"
+
+          # Leave the PR for a human: merge=false and the reason (one per line) for Comment.
+          leave() {
+            echo "::notice::Left for manual review: ${1//$'\n'/; }"
+            { echo "merge=false"; echo "reason<<REASON_EOF"; printf '%s\n' "$1"; echo "REASON_EOF"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          failure() { tr '\n' ' ' < "$err" | sed 's/^gh: //; s/[[:space:]]*$//'; }
+
+          case "$ECOSYSTEM" in
+            composer) lock=composer.lock ;;
+            npm_and_yarn) lock=package-lock.json ;;
+            github_actions)
+              echo "GitHub Actions have no lock file - nothing more to check."
+              echo "merge=true" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            *) leave "the lock file of the $ECOSYSTEM ecosystem cannot be checked" ;;
+          esac
+          dir="${DIRECTORY#/}"
+          dir="${dir%/}"
+          path="${dir:+$dir/}$lock"
+
+          # The PR's own changes: its head against the commit it branched from, not against the
+          # head of the base branch, which may have moved on since.
+          from="$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" --jq .merge_base_commit.sha 2>"$err")" \
+            || leave "the PR could not be compared with its base branch ($(failure))"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$path?ref=$from" > "$work/from" 2>"$err" \
+            || leave "$path could not be read before the update ($(failure)); only composer.lock and package-lock.json are checked"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$path?ref=$HEAD_SHA" > "$work/head" 2>"$err" \
+            || leave "$path could not be read in the PR ($(failure)); only composer.lock and package-lock.json are checked"
+
+          verdict="$(python3 - "$ECOSYSTEM" "$work/from" "$work/head" "$DEPENDENCY_NAMES" "$MERGE_DEV" <<'PY'
+          import json
+          import re
+          import sys
+
+          eco, from_file, head_file, names_arg, merge_dev = sys.argv[1:6]
+          names = [n.strip() for n in names_arg.split(",") if n.strip()]
+          version = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+
+
+          def parse(v):
+              m = version.match(v or "")
+              return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+          def load(path):
+              """name -> {version: development only?}"""
+              data = json.load(open(path))
+              found = {}
+              if eco == "composer":
+                  for section, dev in (("packages", False), ("packages-dev", True)):
+                      for p in data.get(section) or []:
+                          found.setdefault(p["name"], {})[p["version"]] = dev
+                  return found
+              if (data.get("lockfileVersion") or 1) < 2 or not isinstance(data.get("packages"), dict):
+                  raise ValueError("package-lock.json v1 is not supported (lockfileVersion 2 or 3 is)")
+              # One name can sit at several paths (node_modules/a/node_modules/b), in several versions.
+              for key, p in data["packages"].items():
+                  if "node_modules/" not in key or p.get("link") or "version" not in p:
+                      continue
+                  versions = found.setdefault(key.rsplit("node_modules/", 1)[1], {})
+                  versions[p["version"]] = versions.get(p["version"], True) and bool(p.get("dev"))
+              return found
+
+
+          try:
+              old, new = load(from_file), load(head_file)
+          except Exception as e:  # noqa: BLE001 - any unreadable lock file leaves the PR for a human
+              print(json.dumps({"ok": False, "production": True, "reasons": [f"the lock file could not be read: {e}"]}))
+              sys.exit(0)
+
+          reasons = []
+          missing = [n for n in names if n not in new]
+          if not names or missing:
+              reasons.append("the updated package is not in the lock file: " + (", ".join(missing) or "(no name reported)"))
+          production = True
+          if names and not missing:
+              production = any(not all(new[n].values()) for n in names)
+              if not production and merge_dev != "true":
+                  reasons.append(f"{', '.join(names)} is a development-only dependency: nothing changes in production, so it is not merged and deployed automatically")
+
+          added, removed, moved = [], [], []
+          for name in sorted(set(old) | set(new)):
+              if name in names:
+                  continue
+              before, after = old.get(name), new.get(name)
+              if before is None:
+                  added.append(f"{name} is added ({', '.join(sorted(after))})")
+              elif after is None:
+                  removed.append(f"{name} is removed ({', '.join(sorted(before))})")
+              else:
+                  for v in sorted(set(after) - set(before)):
+                      pv = parse(v)
+                      if pv is None or not any((pb := parse(b)) is not None and pb[:2] == pv[:2] and pv > pb for b in before):
+                          moved.append(f"{name} {' / '.join(sorted(before))} -> {v} is more than a patch update")
+          reasons += added + removed + moved
+
+          if len(reasons) > 12:
+              reasons = reasons[:12] + [f"... and {len(reasons) - 12} more"]
+          print(json.dumps({"ok": not reasons, "production": production, "reasons": reasons}))
+          PY
+          )" || leave "the lock files could not be compared"
+
+          echo "production=$(jq -r .production <<<"$verdict")" >> "$GITHUB_OUTPUT"
+          if [ "$(jq -r .ok <<<"$verdict")" = true ]; then
+            echo "$path: every other package moves by a patch at most, and the update is a production dependency."
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          else
+            leave "$(jq -r '.reasons | join("\n")' <<<"$verdict")"
+          fi
+
+      # A PR the lock file check leaves open gets one comment (updated on every run, never
+      # repeated): why, how to do it by hand, and whether the base branch has a high/critical
+      # advisory in production - then the deploy gate blocks until it is fixed (a hotfix
+      # candidate). Never fails the job.
+      - name: Comment
+        id: comment
+        if: steps.lock.outputs.merge == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          DIRECTORY: ${{ steps.meta.outputs.directory }}
+          DEPENDENCY_NAMES: ${{ steps.meta.outputs.dependency-names }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WORK_BRANCH: ${{ inputs.back-merge-branch || github.event.pull_request.base.ref }}
+          REASON: ${{ steps.lock.outputs.reason }}
+          PRODUCTION: ${{ steps.lock.outputs.production }}
+        run: |
+          work="$(mktemp -d)"
+          marker='<!-- dependabot-security-merge -->'
+          dir="${DIRECTORY#/}"
+          dir="${dir%/}"
+          pkgs="$(tr ',' ' ' <<<"$DEPENDENCY_NAMES" | tr -s ' ' | sed 's/^ //; s/ $//')"
+
+          # Does the base branch carry a high/critical advisory in production dependencies? The
+          # same question as the deploy gate, asked of its lock file (no install, no scripts).
+          urgent=""
+          if [ "$PRODUCTION" != false ]; then
+            case "$ECOSYSTEM" in
+              composer) files="composer.json composer.lock" ;;
+              npm_and_yarn) files="package.json package-lock.json" ;;
+              *) files="" ;;
+            esac
+            n=""
+            if [ -n "$files" ]; then
+              got=true
+              for f in $files; do
+                gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/${dir:+$dir/}$f?ref=$BASE_SHA" > "$work/$f" 2>/dev/null || got=false
+              done
+              if [ "$got" = true ]; then
+                case "$ECOSYSTEM" in
+                  composer)
+                    n="$(cd "$work" && composer audit --locked --no-dev --ignore-severity=low --ignore-severity=medium --abandoned=ignore \
+                      --format=json --no-interaction --no-plugins --no-scripts 2>/dev/null \
+                      | jq '[.advisories | objects | to_entries[] | .value[]] | length' 2>/dev/null)" || n="" ;;
+                  npm_and_yarn)
+                    n="$(cd "$work" && npm audit --package-lock-only --omit=dev --json 2>/dev/null \
+                      | jq '(.metadata.vulnerabilities.high // 0) + (.metadata.vulnerabilities.critical // 0)' 2>/dev/null)" || n="" ;;
+                esac
+              fi
+            fi
+            case "$n" in
+              ''|*[!0-9]*) urgent=unknown ;;
+              0) urgent=no ;;
+              *) urgent=yes ;;
+            esac
+          fi
+
+          case "$ECOSYSTEM" in
+            composer) cmd="composer update $pkgs -W --patch-only" ;;
+            npm_and_yarn) cmd="npm update $pkgs" ;;
+            *) cmd="" ;;
+          esac
+          {
+            echo "$marker"
+            echo "**Not merged automatically** — this security update is left for a human:"
+            echo
+            printf '%s\n' "$REASON" | sed 's/^/- /'
+            echo
+            echo "Do it by hand in a branch from \`$WORK_BRANCH\`${cmd:+: \`$cmd\`} (patch releases only; if the fix exists only in a newer minor, decide whether to take it), run the tests and deliver it as usual. Dependabot closes this PR once the fix reaches \`$BASE\`."
+            case "$urgent" in
+              yes) echo; echo "> [!WARNING]"; echo "> \`$BASE\` has a high or critical advisory in its production dependencies: the deploy gate blocks until it is fixed. A hotfix candidate." ;;
+              unknown) echo; echo "The severity in \`$BASE\` could not be checked here: see the \`Security audit\` step of the deploy or the weekly audit issue." ;;
+            esac
+          } > "$work/body"
+
+          id="$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\"))) | .id" 2>/dev/null | tail -n 1)" || id=""
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$work/body" > /dev/null \
+              || echo "::warning::Could not update the comment on the PR."
+          else
+            gh pr comment "$PR_URL" --body-file "$work/body" > /dev/null \
+              || echo "::warning::Could not comment on the PR."
+          fi
+
       - name: Merge
         id: merge
-        if: steps.decide.outputs.merge == 'true'
+        if: steps.lock.outputs.merge == 'true' && inputs.stage != 'decide'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -217,7 +476,7 @@ jobs:
       # A merge made with GITHUB_TOKEN does not trigger the push workflows, so start
       # the deploy explicitly (workflow_dispatch is the one event GITHUB_TOKEN may fire).
       - name: Start deploy
-        if: steps.decide.outputs.merge == 'true' && inputs.deploy-workflow != ''
+        if: steps.merge.outcome == 'success' && inputs.deploy-workflow != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

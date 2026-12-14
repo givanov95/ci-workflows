@@ -3,6 +3,7 @@ name: Tests
 # Runs the script tests, each with `gh` stubbed, so nothing here touches GitHub:
 #   tests/dependabot-security-merge/decide.test.sh - the "Decide" step of dependabot-security-merge.yml
 #   tests/dependabot-security-merge/back-merge.test.sh - its "Back-merge" step (same job: one billed minute)
+#   tests/dependabot-security-merge/lock.test.sh - its "Check lock file" and "Comment" steps (same job)
 #   tests/board-sync/sync.test.sh - .github/actions/board-sync/sync.sh (also what board-sync.yml runs)
 #   tests/deploy-release/release.test.sh - .github/actions/deploy-release/release.sh (gh and curl stubbed)
 #   tests/skip-if-tested/skip.test.sh - .github/actions/skip-if-tested/skip.sh
@@ -52,6 +53,10 @@ jobs:
       - name: Run back-merge.test.sh
         if: ${{ !cancelled() }}
         run: bash tests/dependabot-security-merge/back-merge.test.sh
+
+      - name: Run lock.test.sh
+        if: ${{ !cancelled() }}
+        run: bash tests/dependabot-security-merge/lock.test.sh
 
   board-sync:
     name: board-sync script

@@ -197,11 +197,35 @@ a rollback should only be attempted when the site was healthy before and is not 
 ### `dependabot-security-merge.yml` — merge Dependabot security updates after green tests
 
 A gate + merge step, **not** a test runner: every project has its own CI (databases, asset
-build), so the caller runs that as a job and this workflow depends on it (`needs`). It merges a
-PR only when **all** of these hold: opened by Dependabot, a **security** update (a PR for an
-ecosystem that `dependabot.yml` does not configure for version updates, or one marked as a security
-update — version updates are never touched), a semver level in `allowed-update-types`, and the
-caller's tests passed. Anything else is left open for a human.
+build), so the caller runs that as a job between two calls of this workflow — `stage: decide`
+first, so that the tests run only for a PR that will be merged, and the merge after the tests
+(`needs`). It merges a PR only when **all** of these hold: opened by Dependabot, a **security**
+update (a PR for an ecosystem that `dependabot.yml` does not configure for version updates, or one
+marked as a security update — version updates are never touched), a semver level in
+`allowed-update-types`, a clean lock file (below), and the caller's tests passed. Anything else is
+left open for a human.
+
+**Lock file.** Dependabot updates the named package together with all its dependencies (for
+composer `composer update <pkg> --with-all-dependencies`; not configurable), so the PR title says
+nothing about the rest of the lock file — gwebsolutions-dev/appointix#378, "laravel/framework
+13.40.0 → 13.44.1", also moved Symfony 8.1 → 8.2. `update-types` in `dependabot.yml` does not help:
+it applies to version updates only. So the PR's `composer.lock` / `package-lock.json` (v2/v3) is
+compared with the one it branched from: it is merged only when every **other** package moves by a
+patch at most and none is added or removed, and when the updated package is a **production**
+dependency (`packages` in `composer.lock`, not `"dev": true` in `package-lock.json` — fetch-metadata
+says only `indirect` for a transitive one). A development-only update changes nothing in
+production and is not worth a deploy; `merge-dev-dependencies: true` merges it anyway. Fails
+closed: another ecosystem with a lock file (yarn, pnpm, …), a lock file that cannot be read or a
+version that cannot be compared (`dev-main`) leaves the PR. GitHub Actions have no lock file and
+are checked as before.
+
+A PR left this way gets **one comment** (updated on every run, never repeated): the reasons, the
+command to do it by hand in a branch from `back-merge-branch` (or the base branch) —
+`composer update <pkg> -W --patch-only` / `npm update <pkg>` — and, for a production dependency,
+whether the base branch has a high or critical advisory in its production dependencies (`composer
+audit` / `npm audit` on its lock file, no install): then the deploy gate blocks until it is fixed,
+and the comment marks it a hotfix candidate. Covered by `tests/dependabot-security-merge/lock.test.sh`
+(the lock files before and after appointix #377 and #378 are fixtures).
 
 A PR that bumps several dependencies at once (a vulnerable package plus its ancestor, a
 `dependabot/…/multi-…` branch) has no `update-type` from `dependabot/fetch-metadata`. For those
@@ -225,7 +249,9 @@ minutes; the merge commit is tested with the next PR or promotion. Covered by
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `allowed-update-types` | `patch,minor` | Semver levels that may be merged automatically. |
+| `stage` | `merge` | `decide`: only decide (and comment when the PR is left for a human); the output `merge` gates the caller's tests. `merge`: decide and merge. |
+| `allowed-update-types` | `patch,minor` | Semver levels that may be merged automatically (the named package; every other package in the lock file: patch only). |
+| `merge-dev-dependencies` | `false` | Also merge (and deploy) a security update of a development-only dependency. |
 | `deploy-workflow` | – | Workflow file to start after the merge (e.g. `deploy.yml`). Leave empty if nothing deploys on push. |
 | `back-merge-branch` | – | Branch to bring up to date with the base branch after the merge (e.g. `dev`). Leave empty when work is based on the base branch itself. |
 
@@ -247,8 +273,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  decide:
+    permissions:   # the same as merge: a called job may not ask for more than its caller grants
+      contents: write
+      pull-requests: write
+      actions: write
+    uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<commit-sha>  # v1.12.0
+    with:
+      stage: decide
+
   ci:
-    if: github.actor == 'dependabot[bot]'
+    needs: decide
+    if: needs.decide.outputs.merge == 'true'
     # ... the project's own test job (same steps as its deploy `ci`)
 
   merge:
@@ -257,7 +293,7 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
-    uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<commit-sha>  # v1.5.1
+    uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<commit-sha>  # v1.12.0
     with:
       deploy-workflow: deploy.yml
       back-merge-branch: dev   # only when work is based on dev
