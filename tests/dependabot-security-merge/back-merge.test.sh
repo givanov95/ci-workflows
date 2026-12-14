@@ -31,16 +31,17 @@ mkdir "$work/bin"
 cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 # Every call is logged to $CALLS. Behaviour from the environment:
-#   BASE_SHA / TARGET_SHA  heads of the branches (TARGET_SHA empty = the branch does not exist)
-#   REF_ERROR              any value: reading a ref fails with HTTP 500
+#   BASE_SHA               the PR's merge commit; PR_STATE its state (MERGED, or OPEN when only queued)
+#   TARGET_SHA             head of dev (empty = the branch does not exist)
+#   REF_ERROR              any value: reading the PR or the ref fails with HTTP 500
 #   PATCH                  ok | nonff | workflow       (the fast-forward)
 #   MERGE                  201 | 204 | 409 | workflow | 500  (POST /merges)
 echo "$*" >> "$CALLS"
 fail() { echo "{\"message\":\"$1\"}"; echo "gh: $1 (HTTP $2)" >&2; exit 1; }
 case "$*" in
-    "api repos/o/r/git/ref/heads/main --jq .object.sha")
+    "pr view https://github.com/o/r/pull/1 --json state,mergeCommit --jq select(.state == \"MERGED\") | .mergeCommit.oid")
         [ -z "${REF_ERROR:-}" ] || fail 'Server Error' 500
-        echo "$BASE_SHA" ;;
+        [ "${PR_STATE:-MERGED}" != MERGED ] || echo "$BASE_SHA" ;;
     "api repos/o/r/git/ref/heads/dev --jq .object.sha")
         [ -z "${REF_ERROR:-}" ] || fail 'Server Error' 500
         [ -n "$TARGET_SHA" ] || fail 'Not Found' 404
@@ -114,6 +115,7 @@ expect 'workflow files: refused, warn'                 warn     PATCH=workflow M
 grep -q 'workflows' "$work/log" || { failed=$((failed + 1)); echo 'FAIL: the refusal should name .github/workflows'; }
 expect 'other refusal: warn'                           warn     PATCH=nonff MERGE=500
 expect 'a ref cannot be read: warn'                    warn     REF_ERROR=1
+expect 'PR only queued, not merged: warn'              warn     PR_STATE=OPEN
 expect 'dev does not exist: skip quietly'              skip     TARGET_SHA=
 expect 'back-merge branch is the base branch: skip'    skip     TARGET=main
 

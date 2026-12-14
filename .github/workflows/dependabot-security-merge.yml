@@ -207,6 +207,7 @@ jobs:
           fi
 
       - name: Merge
+        id: merge
         if: steps.decide.outputs.merge == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -233,7 +234,8 @@ jobs:
       # A push made with GITHUB_TOKEN starts no workflow, so this costs no extra run.
       - name: Back-merge
         id: back-merge
-        if: steps.decide.outputs.merge == 'true' && inputs.back-merge-branch != ''
+        # Also when Start deploy failed: the PR is merged either way.
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && inputs.back-merge-branch != '' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -259,8 +261,11 @@ jobs:
             exit 0
           fi
 
-          base_sha="$(gh api "repos/$REPO/git/ref/heads/$BASE" --jq .object.sha 2>"$err")" \
-            || left_behind "the head of $BASE could not be read ($(reason))"
+          # The PR's own merge commit, not the head of $BASE: that is what $TARGET must contain
+          # (and a PR that is only queued for merging has none yet).
+          base_sha="$(gh pr view "$PR_URL" --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid' 2>"$err")" \
+            || left_behind "the merged PR could not be read ($(reason))"
+          [ -n "$base_sha" ] || left_behind "the PR is not merged into $BASE yet (queued?)"
           if ! target_sha="$(gh api "repos/$REPO/git/ref/heads/$TARGET" --jq .object.sha 2>"$err")"; then
             if grep -q 'HTTP 404' "$err"; then
               echo "::notice::Branch $TARGET does not exist - nothing to bring up to date."
