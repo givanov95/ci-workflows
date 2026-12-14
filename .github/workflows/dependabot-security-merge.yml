@@ -23,6 +23,7 @@ name: Dependabot Security Merge
 #       uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@v1
 #       with:
 #         deploy-workflow: deploy.yml   # omit if the project does not deploy
+#         back-merge-branch: dev        # omit if work is based on main itself
 #
 # What it merges: a PR opened by Dependabot that is a security update (an ecosystem not
 # configured for version updates in dependabot.yml, or marked as one — see Decide) and bumps patch/minor versions only. Anything else — version
@@ -34,6 +35,9 @@ name: Dependabot Security Merge
 # raised above). A merge made with GITHUB_TOKEN does not trigger `push` workflows, so
 # when the project deploys on push, name its workflow in `deploy-workflow` and it is
 # started explicitly with `workflow_dispatch` (add that trigger to the deploy workflow).
+#
+# The merge skips the branch work is based on (e.g. dev, promoted to main). Name it in
+# `back-merge-branch` and it is brought up to date right after the merge (see Back-merge).
 on:
   workflow_call:
     inputs:
@@ -45,6 +49,14 @@ on:
         description: >-
           Workflow file to start on the base branch after the merge (e.g. deploy.yml; it
           needs a workflow_dispatch trigger). Leave empty if nothing deploys on push.
+        type: string
+        default: ''
+      back-merge-branch:
+        description: >-
+          Branch to bring up to date with the base branch right after the merge (e.g. dev, when
+          work is based on dev and only reaches main by promotion). A fast-forward, or a merge
+          commit when it has commits of its own; a conflict or refusal only warns. Leave empty
+          to leave it alone.
         type: string
         default: ''
 
@@ -195,6 +207,7 @@ jobs:
           fi
 
       - name: Merge
+        id: merge
         if: steps.decide.outputs.merge == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,3 +224,80 @@ jobs:
           BASE: ${{ github.event.pull_request.base.ref }}
           DEPLOY: ${{ inputs.deploy-workflow }}
         run: gh workflow run "$DEPLOY" --repo "$REPO" --ref "$BASE"
+
+      # The merge went straight into the base branch (production), past the branch work is based
+      # on (`back-merge-branch`, e.g. dev). Bring that branch up to date at once, on GitHub's side:
+      # a fast-forward when it has nothing of its own, otherwise a merge commit. It runs after the
+      # deploy was started and never fails the job: when it cannot be done (a conflict, a commit
+      # under .github/workflows/ — GITHUB_TOKEN has no `workflows` permission — or any other
+      # refusal) it leaves a warning and a PR comment, and the branch is merged by hand as before.
+      # A push made with GITHUB_TOKEN starts no workflow, so this costs no extra run.
+      - name: Back-merge
+        id: back-merge
+        # Also when Start deploy failed: the PR is merged either way.
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && inputs.back-merge-branch != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          TARGET: ${{ inputs.back-merge-branch }}
+        run: |
+          err="$(mktemp)"
+
+          # A warning in the run and a comment on the merged PR; never a failure.
+          left_behind() {
+            echo "::warning::$TARGET was not brought up to date with $BASE: $1. Merge $BASE into $TARGET by hand before the next promotion (git merge origin/$BASE)."
+            gh pr comment "$PR_URL" --body "This security update was merged into \`$BASE\`, but \`$TARGET\` could not be brought up to date with it automatically: $1. Merge \`$BASE\` into \`$TARGET\` by hand before the next promotion (\`git merge origin/$BASE\`)." \
+              || echo "::warning::Could not comment on the PR."
+            exit 0
+          }
+          # The message of a failed gh call (its stderr, one line).
+          reason() { tr '\n' ' ' < "$err" | sed 's/^gh: //; s/[[:space:]]*$//'; }
+
+          if [ "$TARGET" = "$BASE" ]; then
+            echo "back-merge-branch is the base branch ($BASE) - nothing to do."
+            exit 0
+          fi
+
+          # The PR's own merge commit, not the head of $BASE: that is what $TARGET must contain
+          # (and a PR that is only queued for merging has none yet).
+          base_sha="$(gh pr view "$PR_URL" --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid' 2>"$err")" \
+            || left_behind "the merged PR could not be read ($(reason))"
+          [ -n "$base_sha" ] || left_behind "the PR is not merged into $BASE yet (queued?)"
+          if ! target_sha="$(gh api "repos/$REPO/git/ref/heads/$TARGET" --jq .object.sha 2>"$err")"; then
+            if grep -q 'HTTP 404' "$err"; then
+              echo "::notice::Branch $TARGET does not exist - nothing to bring up to date."
+              exit 0
+            fi
+            left_behind "the head of $TARGET could not be read ($(reason))"
+          fi
+          if [ "$target_sha" = "$base_sha" ]; then
+            echo "$TARGET is already at $BASE ($base_sha)."
+            exit 0
+          fi
+
+          # Fast-forward: GitHub refuses it (force=false) when $TARGET has commits of its own.
+          if gh api -X PATCH "repos/$REPO/git/refs/heads/$TARGET" -f sha="$base_sha" -F force=false > /dev/null 2>"$err"; then
+            echo "$TARGET fast-forwarded to $BASE ($base_sha)."
+            exit 0
+          fi
+          echo "No fast-forward ($(reason)) - merging $BASE into $TARGET."
+
+          # 201: merged, 204: $TARGET already contains $BASE, 409: conflict.
+          if out="$(gh api -i -X POST "repos/$REPO/merges" -f base="$TARGET" -f head="$base_sha" \
+              -f commit_message="Merge branch '$BASE' into $TARGET"$'\n\n'"Bring back the Dependabot security update merged straight into $BASE ($PR_URL)." 2>"$err")"; then
+            status="$(printf '%s\n' "$out" | sed -n '1s/^HTTP\/[0-9.]* \([0-9][0-9]*\).*/\1/p')"
+            case "$status" in
+              201) echo "$BASE merged into $TARGET." ;;
+              204) echo "$TARGET already contains $BASE." ;;
+              *) left_behind "unexpected answer from GitHub (HTTP ${status:-?})" ;;
+            esac
+          elif grep -q 'HTTP 409' "$err"; then
+            left_behind "merging $BASE into $TARGET conflicts"
+          elif grep -qi 'workflow' "$err"; then
+            left_behind "GitHub refused it, because the merge changes files under .github/workflows/ and GITHUB_TOKEN may not ($(reason))"
+          else
+            left_behind "GitHub refused the merge ($(reason))"
+          fi
