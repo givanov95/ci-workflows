@@ -287,7 +287,8 @@ jobs:
 
   ci:
     needs: decide
-    if: needs.decide.outputs.merge == 'true'
+    # Only Dependabot's own pushes: a commit someone added to its branch must not be merged and deployed unreviewed.
+    if: github.actor == 'dependabot[bot]' && needs.decide.outputs.merge == 'true'
     # ... the project's own test job (same steps as its deploy `ci`)
 
   merge:
