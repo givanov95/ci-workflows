@@ -208,12 +208,26 @@ A PR that bumps several dependencies at once (a vulnerable package plus its ance
 the level is read from the `Updates \`name\` from A to B` lines of Dependabot's commit message:
 the highest level wins, and if any dependency cannot be read (no such line, pre-release or
 non-numeric version, downgrade) the PR stays open. The step is covered by
-`tests/dependabot-security-merge/decide.test.sh` (bash, jq, PyYAML; nothing runs it automatically).
+`tests/dependabot-security-merge/decide.test.sh` (bash, jq, PyYAML; run by `tests.yml`).
+
+**Back-merge.** Dependabot security updates always target the default branch: `target-branch` in
+`dependabot.yml` applies to version updates only. In a repo whose work is based on another branch
+(`dev`, promoted to `main` by fast-forward), the merge therefore leaves `main` with a commit `dev`
+lacks, and the next promotion stops. Name that branch in `back-merge-branch` and, right after the
+merge and the deploy start, the job brings it up to date on GitHub's side: a fast-forward when it
+has nothing of its own, otherwise a merge commit `Merge branch 'main' into dev`. It never fails the
+job: on a conflict, a refusal (GITHUB_TOKEN has no `workflows` permission, so a merge that changes
+`.github/workflows/` is refused) or any other error it leaves a warning in the run and a comment on
+the PR, and the branch is merged by hand as before. A missing branch is skipped quietly. The push
+is made with GITHUB_TOKEN, so it starts no workflow (`dev` does not deploy) and costs no extra
+minutes; the merge commit is tested with the next PR or promotion. Covered by
+`tests/dependabot-security-merge/back-merge.test.sh`.
 
 | Input | Default | Description |
 | --- | --- | --- |
 | `allowed-update-types` | `patch,minor` | Semver levels that may be merged automatically. |
 | `deploy-workflow` | – | Workflow file to start after the merge (e.g. `deploy.yml`). Leave empty if nothing deploys on push. |
+| `back-merge-branch` | – | Branch to bring up to date with the base branch after the merge (e.g. `dev`). Leave empty when work is based on the base branch itself. |
 
 **No token or secret is needed.** The job merges with its own `GITHUB_TOKEN` (the caller grants
 `contents: write`, `pull-requests: write`, `actions: write`). A merge made with `GITHUB_TOKEN`
@@ -246,6 +260,7 @@ jobs:
     uses: givanov95/ci-workflows/.github/workflows/dependabot-security-merge.yml@<commit-sha>  # v1.5.1
     with:
       deploy-workflow: deploy.yml
+      back-merge-branch: dev   # only when work is based on dev
 ```
 
 Also enable *Dependabot alerts* and *Dependabot security updates* on the repo
