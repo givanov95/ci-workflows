@@ -23,7 +23,7 @@ name: Dependabot Security Merge
 #         back-merge-branch: dev        # the same inputs as the merge call (the comment names it)
 #     ci:
 #       needs: decide
-#       if: needs.decide.outputs.merge == 'true'
+#       if: github.actor == 'dependabot[bot]' && needs.decide.outputs.merge == 'true'  # only Dependabot's own pushes
 #       ...                      # the project's own test job
 #     merge:
 #       needs: ci
