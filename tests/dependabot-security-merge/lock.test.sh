@@ -39,8 +39,9 @@ mkdir "$work/bin"
 cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 # Calls are logged to $CALLS. Files by ref: F1 = before the update ($FROM_FILE), H1 = the PR
-# ($HEAD_FILE), B1 = the base branch (any name: "{}", for the audit). COMPARE_FAIL / FILE_FAIL
-# make those calls fail; EXISTING_COMMENT is the id of an earlier comment of ours.
+# ($HEAD_FILE), B1 = the base branch ("{}", or $BASE_DIR/<file> when given). COMPARE_FAIL / FILE_FAIL
+# make those calls fail; EXISTING_COMMENT is the id of an earlier comment of ours. The advisories
+# that affect a version are $ADVISORIES/<pkg>@<version> (/ as _; no file = none, no dir = the call fails).
 echo "$*" >> "$CALLS"
 fail() { echo "gh: $1 (HTTP $2)" >&2; exit 1; }
 last="${*: -1}"
@@ -53,9 +54,16 @@ case "$*" in
         case "$last" in
             *"?ref=F1") cat "$FROM_FILE" ;;
             *"?ref=H1") cat "$HEAD_FILE" ;;
-            *"?ref=B1") echo '{}' ;;
+            *"?ref=B1")
+                file="${last##*/}"
+                file="${BASE_DIR:-/none}/${file%%\?*}"
+                if [ -f "$file" ]; then cat "$file"; else echo '{}'; fi ;;
             *) fail 'Not Found' 404 ;;
         esac ;;
+    "api -X GET /advisories -f ecosystem=npm -f affects="*" -f per_page=100")
+        [ -n "${ADVISORIES:-}" ] || fail 'Server Error' 500
+        affects="${8#affects=}"
+        if [ -f "$ADVISORIES/${affects//\//_}" ]; then cat "$ADVISORIES/${affects//\//_}"; else echo '[]'; fi ;;
     "api repos/o/r/issues/1/comments --paginate --jq "*)
         [ -z "${EXISTING_COMMENT:-}" ] || echo "$EXISTING_COMMENT" ;;
     "api -X PATCH repos/o/r/issues/comments/"*) cat "${last#body=@}" > "$BODY"; echo patched >> "$COMMENTS" ;;
@@ -269,6 +277,58 @@ grep -qx patched "$work/comments"; check 'the earlier comment is edited, not rep
 comment 'development-only: no audit' PRODUCTION=false ECOSYSTEM=npm_and_yarn DEPENDENCY_NAMES='minimatch' REASON='minimatch is a development-only dependency'
 ! grep -q -e 'audit' "$work/calls"; check 'no audit for a development-only dependency' $? 'no audit call'
 body_has 'npm command' '`npm update minimatch`'
+body_has 'npm update is not patch only' 'takes the newest version the ranges allow, not only a patch'
+
+# npm: the command names the lowest version without an advisory. `lib` 2.1.0 is fixed in 2.1.5 by one
+# advisory and in 2.1.6 by another, and 2.1.6 has one of its own, fixed in 2.2.0; `@s/tool` in 3.0.2.
+base="$work/base"
+adv="$work/advisories"
+mkdir "$base" "$adv"
+echo '{"dependencies": {"lib": "^2.0.0", "twice": "^1.0.0", "nofix": "^1.0.0"}, "devDependencies": {"@s/tool": "^3.0.0"}}' > "$base/package.json"
+npm_lock "$base/package-lock.json" node_modules/lib:2.1.0 node_modules/@s/tool:3.0.0:dev node_modules/deep:1.0.0 node_modules/nofix:1.0.0 \
+    node_modules/twice:1.0.0 node_modules/x/node_modules/twice:0.9.0 node_modules/x/node_modules/other-lib:1.0.0
+advisory() { # advisory <pkg@version> [<pkg> <range> <fix|null> ...] - one advisory per triple, on top of earlier ones
+    local file="$adv/${1//\//_}"
+    shift
+    [ -f "$file" ] || echo '[]' > "$file"
+    while [ $# -gt 0 ]; do
+        jq --arg p "$1" --arg r "$2" --arg f "$3" '. + [{vulnerabilities: [
+            {package: {name: "\($p)-fork"}, vulnerable_version_range: "< 99.0.0", first_patched_version: "99.0.0"},
+            {package: {name: $p}, vulnerable_version_range: ">= 9.0.0-beta.1, < 9.0.4", first_patched_version: "9.0.4"},
+            {package: {name: $p}, vulnerable_version_range: $r, first_patched_version: (if $f == "null" then null else $f end)}]}]' "$file" > "$file.new"
+        mv "$file.new" "$file"
+        shift 3
+    done
+}
+advisory lib@2.1.0 lib '>= 2.0.0, < 2.1.5' 2.1.5 lib '< 2.1.6' 2.1.6
+advisory lib@2.1.6 lib '= 2.1.6' 2.2.0
+advisory @s/tool@3.0.0 @s/tool '>= 3.0.0, < 3.0.2' 3.0.2
+advisory deep@1.0.0 deep '< 1.0.1' 1.0.1
+advisory twice@1.0.0 twice '< 1.0.1' 1.0.1
+advisory nofix@1.0.0 nofix '< 1.0.1' 1.0.1 nofix '<= 1.0.0' null
+npm=(ECOSYSTEM=npm_and_yarn BASE_DIR="$base" ADVISORIES="$adv" AUDIT=0)
+
+comment 'npm: the lowest fixed version' "${npm[@]}" DEPENDENCY_NAMES=lib
+body_has 'npm: over all advisories, and the next ones' '`npm install lib@2.2.0` (the lowest version without a known advisory; if that is a newer minor or major, decide whether to take it), run'
+body_lacks 'npm: no npm update then' 'npm update'
+comment 'npm: a scoped development-only package' "${npm[@]}" PRODUCTION=false DEPENDENCY_NAMES=@s/tool
+body_has 'npm: scoped name' '`npm install @s/tool@3.0.2`'
+comment 'npm: a direct and a transitive package' "${npm[@]}" DEPENDENCY_NAMES='lib, deep'
+body_has 'npm: both commands' '`npm install lib@2.2.0 && npm update deep`'
+body_has 'npm: both hints' 'decide whether to take it; `npm update` takes'
+comment 'npm: two copies of the package' "${npm[@]}" DEPENDENCY_NAMES=twice
+body_has 'npm: two copies stay with npm update' '`npm update twice`'
+comment 'npm: an advisory without a fix' "${npm[@]}" DEPENDENCY_NAMES=nofix
+body_has 'npm: no fix stays with npm update' '`npm update nofix`'
+comment 'npm: no advisory found' "${npm[@]}" ADVISORIES="$base" DEPENDENCY_NAMES=lib
+body_has 'npm: nothing known stays with npm update' '`npm update lib`'
+comment 'npm: the advisories cannot be read' "${npm[@]}" ADVISORIES= DEPENDENCY_NAMES=lib
+body_has 'npm: no answer stays with npm update' '`npm update lib`'
+comment 'npm: the files cannot be read' "${npm[@]}" FILE_FAIL=1 DEPENDENCY_NAMES=lib
+body_has 'npm: no files stays with npm update' '`npm update lib`'
+comment 'composer keeps its command' AUDIT=0 ADVISORIES="$adv"
+body_has 'composer: patch releases' '(patch releases where possible;'
+! grep -q '/advisories' "$work/calls"; check 'composer asks for no advisories' $? 'no /advisories call'
 comment 'left by Decide (a major)' AUDIT=0 REASON='a major update, and only [patch,minor] are merged automatically'
 body_has 'a Decide reason is commented too' '- a major update, and only [patch,minor] are merged automatically'
 
