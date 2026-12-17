@@ -223,7 +223,9 @@ Every security update left for a human — by the lock file or already by the ch
 outside `allowed-update-types`, a level that cannot be read) — gets **one comment** (updated on every run, never repeated): not to merge it
 as it is (with `stage: decide` the caller's tests run only for a PR that will be merged), the reasons, the
 command to do it by hand in a branch from `back-merge-branch` (or the base branch) —
-`composer update <pkg> -W --patch-only` / `npm update <pkg>` — and, for a production dependency,
+`composer update <pkg> -W --patch-only`, or for npm, which has no such option, `npm install <pkg>@<version>` with
+the lowest version no advisory in GitHub's database affects (a direct dependency with one copy in the
+lock file; otherwise `npm update <pkg>`, which takes the newest version the ranges allow) — and, for a production dependency,
 whether the base branch has a high or critical advisory in its production dependencies (`composer
 audit` / `npm audit` on its lock file, no install): then the deploy gate blocks until it is fixed,
 and the comment marks it a hotfix candidate. Covered by `tests/dependabot-security-merge/lock.test.sh`
